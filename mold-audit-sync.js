@@ -1,47 +1,71 @@
-// 模具管理扩展脚本 v2（无 define 环境）：alert 拦截 + 全局挂载 + fiber 挖 vm + 按钮注入
+// 模具管理扩展脚本 v3：cb.defineInner 注册模块（满足 requirejs doAction 契约）+ alert 拦截 + 按钮注入
 (function () {
-  if (window.__MOLD_EXT_V2) return;
-  window.__MOLD_EXT_V2 = true;
+  if (window.__MOLD_EXT_V3) return;
+  window.__MOLD_EXT_V3 = true;
   function log(msg) { try { console.log("[mold-ext] " + msg); } catch (e) {} }
 
-  // 1. 拦截 alert（框架对无 define 模块会 alert 阻塞主线程）
+  // 0. alert 拦截（防框架 alert 分支阻塞）
   if (!window.__ORIG_ALERT) {
     window.__ORIG_ALERT = window.alert;
     window.alert = function (msg) { try { console.log("[ext-alert] " + msg); } catch (e) {} };
   }
 
-  // 2. 从工具栏按钮 React fiber 链挖 viewmodel（有 getGridModel 的对象）
-  function digVm() {
+  // 1. 注册模块给 requirejs（名字 = 当前脚本 URL），使框架回调拿到 doAction → 页面初始化链正常走完
+  var VM = null;
+  function doAction(act, vm) {
+    log("doAction " + act + " vm=" + !!vm);
+    if (act === "init" && vm) VM = vm;
+    if (act === "init") {
+      window.__MOLD_EXT_READY = true;
+      startInject();
+    }
+  }
+  try {
+    var src = (document.currentScript && document.currentScript.src) || null;
+    if (window.cb && window.cb.defineInner) {
+      if (src) window.cb.defineInner(src, [], function () { return { doAction: doAction }; });
+      // 名字规范化兜底（去 .js）
+      if (src && /\.js$/.test(src)) {
+        try { window.cb.defineInner(src.replace(/\.js$/, ""), [], function () { return { doAction: doAction }; }); } catch (e) {}
+      }
+      log("defineInner 注册完成 src=" + (src || "无").slice(0, 60));
+    }
+  } catch (e) { log("reg err " + e.message); }
+
+  // 2. 挖 vm（优先 doAction 传入，fiber 兜底）
+  function getVm() {
+    if (VM && typeof VM.getGridModel === "function") return VM;
     try {
-      var btn = null;
-      var cands = document.querySelectorAll("button");
+      var btn = null, cands = document.querySelectorAll("button");
       for (var i = 0; i < cands.length; i++) {
         var t = (cands[i].textContent || "").trim();
         if (/刷新|新增|下推|删除/.test(t) && cands[i].getBoundingClientRect().width > 0) { btn = cands[i]; break; }
       }
-      if (!btn) return null;
-      var fk = null;
-      for (var k in btn) { if (k.indexOf("__reactFiber$") === 0) { fk = k; break; } }
-      if (!fk) return null;
-      var f = btn[fk], hops = 0;
-      while (f && hops < 40) {
-        var mp = f.memoizedProps;
-        if (mp) {
-          var cands2 = [mp, mp.viewmodel, mp.vm, mp.viewModel, f.stateNode];
-          for (var j = 0; j < cands2.length; j++) {
-            var o = cands2[j];
-            if (o && typeof o.getGridModel === "function") return o;
-            if (o && o.viewmodel && typeof o.viewmodel.getGridModel === "function") return o.viewmodel;
+      if (btn) {
+        var fk = null;
+        for (var k in btn) { if (k.indexOf("__reactFiber$") === 0) { fk = k; break; } }
+        if (fk) {
+          var f = btn[fk], hops = 0;
+          while (f && hops < 40) {
+            var mp = f.memoizedProps;
+            if (mp) {
+              var cs = [mp, mp.viewmodel, mp.vm, mp.viewModel, f.stateNode];
+              for (var j = 0; j < cs.length; j++) {
+                var o = cs[j];
+                if (o && typeof o.getGridModel === "function") return o;
+                if (o && o.viewmodel && typeof o.viewmodel.getGridModel === "function") return o.viewmodel;
+              }
+            }
+            f = f.return; hops++;
           }
         }
-        f = f.return; hops++;
       }
     } catch (e) { log("digVm err " + e.message); }
     return null;
   }
 
-  // 3. 审核并回写（纯 API）
-  async function doSync(moldId, vm) {
+  // 3. 审核并回写
+  async function doSync(moldId) {
     log("开始同步: 台账 " + moldId);
     var lr = await fetch("/iuap-yonbuilder-runtime/bill/list?terminalType=1&serviceCode=mm_inList&locale=zh_CN", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -72,8 +96,7 @@
       log("审核: code=" + au.code + " success=" + (au.data && au.data.successCount));
       if (au.code !== 200) { window.__ORIG_ALERT("审核失败：" + JSON.stringify(au.message || au).slice(0, 150)); return; }
       await new Promise(function (r) { setTimeout(r, 3500); });
-    } else { log("入库单已审核过，直接回写"); }
-    // 回写台账
+    }
     var m = (await (await fetch("/iuap-yonbuilder-runtime/bill/detail?locale=zh_CN&serviceCode=mm_moldList&billnum=mm_mold&id=" + moldId + "&terminalType=1")).json()).data || {};
     var fresh = (await (await fetch("/iuap-yonbuilder-runtime/bill/detail?locale=zh_CN&serviceCode=mm_inList&billnum=mm_in&id=" + bill.id + "&terminalType=1")).json()).data || {};
     m.stockBillNo = bill.id;
@@ -87,7 +110,7 @@
     log("回写: " + ms.code);
     if (ms.code === 200) {
       window.__ORIG_ALERT("审核并回写完成：入库单已审核，台账已更新入库标识/入库日期/模具状态");
-      try { vm && vm.execute && vm.execute("refresh"); } catch (e) { try { vm && vm.refresh && vm.refresh(); } catch (e2) {} }
+      try { VM && VM.execute && VM.execute("refresh"); } catch (e) {}
     } else { window.__ORIG_ALERT("回写失败：" + JSON.stringify(ms.message || ms).slice(0, 150)); }
   }
 
@@ -105,8 +128,7 @@
     btn.textContent = "审核入库并回写";
     btn.style.cssText = "margin-left:8px;padding:0 12px;height:28px;background:#e33c2e;color:#fff;border:none;border-radius:2px;cursor:pointer;font-size:12px;";
     btn.onclick = function () {
-      var vm = digVm();
-      var moldId = null;
+      var vm = getVm(), moldId = null;
       try {
         var gm = vm && vm.getGridModel();
         var sel = gm && gm.getSelectedRows && gm.getSelectedRows();
@@ -118,7 +140,7 @@
       } catch (e) { log("sel err " + e.message); }
       if (!moldId) { window.__ORIG_ALERT("请先勾选一条台账记录"); return; }
       btn.disabled = true; btn.textContent = "处理中...";
-      doSync(moldId, vm).then(function () { btn.disabled = false; btn.textContent = "审核入库并回写"; })
+      doSync(moldId).then(function () { btn.disabled = false; btn.textContent = "审核入库并回写"; })
         .catch(function (e) { window.__ORIG_ALERT("异常：" + (e.message || e)); btn.disabled = false; btn.textContent = "审核入库并回写"; });
     };
     bar.appendChild(btn);
@@ -126,12 +148,11 @@
     log("按钮已注入");
     return true;
   }
-
-  // 5. 启动：等页面渲染后注入
-  var tries = 0;
-  var timer = setInterval(function () {
-    var ok = injectButton();
-    if (ok || ++tries > 40) { clearInterval(timer); if (!ok) log("按钮注入失败（工具栏未找到）"); }
-  }, 1500);
-  log("v2 loaded");
+  function startInject() {
+    var tries = 0;
+    var timer = setInterval(function () {
+      var ok = injectButton();
+      if (ok || ++tries > 40) clearInterval(timer);
+    }, 1500);
+  }
 })();
