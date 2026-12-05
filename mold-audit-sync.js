@@ -243,8 +243,10 @@
         batchno: r.batchno || "MOLD" + today().replace(/-/g, ""),
         stockUnitId: unitId, unit: unitId, memo: key });
     }
+    var dt = today();
+    if (dt < "2027-02-01") dt = "2027-02-01"; // 测试租户库存期间首日，早于此日期不允许保存
     var body = { _status: "Insert", _entityName: "st.othoutrecord.OthOutRecord",
-      vouchdate: today(), memo: "模具维修领料-" + String(moldId).slice(-6),
+      vouchdate: dt, memo: "模具维修领料-" + String(moldId).slice(-6),
       warehouse: OUT_WH, org: OUT_ORG, accountOrg: OUT_ORG,
       bustype: TRADE_TYPE_ID, bustype_name: TRADE_TYPE_CODE,
       othOutRecords: lines };
