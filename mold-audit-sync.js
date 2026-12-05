@@ -205,38 +205,49 @@
     } else { toast("报废回写失败：" + String(s.message).slice(0, 120), false); }
   }
 
-  // 4. 材料领料出库：维修单孙表材料 → 其他出库单（交易类型 MOLD_REPAIR_ISSUE）
+  // 4. 材料领料出库：维修单孙表(mm_repair_detailList) → 其他出库单（交易类型 MOLD_REPAIR_ISSUE）
   var TRADE_TYPE_ID = "2690657107722108932";
   var TRADE_TYPE_CODE = "MOLD_REPAIR_ISSUE";
   var OUT_ORG = "2677340604597272578";
   var OUT_WH = "2690316070141034497";
-  var OUT_WH_NAME = "北滘废料仓";
+  async function findMaterial(key) {
+    for (var p = 1; p <= 10; p++) {
+      var ref = await post("bill/ref/getRefData?refCode=productcenter.productref&pageIndex=" + p + "&pageSize=20&terminalType=1&locale=zh_CN",
+        { refCode: "productcenter.productref", pageIndex: p, pageSize: 20 });
+      var recs = (((ref.data || {}).gridData || {}).recordList) || [];
+      if (!recs.length) break;
+      var hit = recs.filter(function (x) { return (x.name || "") === key; })[0]
+        || recs.filter(function (x) { return (x.code || "") === key; })[0]
+        || recs.filter(function (x) { return (x["detail!shortName"] || "") === key; })[0]
+        || recs.filter(function (x) { return ((x.name || "") + (x.code || "")).indexOf(key) >= 0; })[0];
+      if (hit) return hit;
+    }
+    return null;
+  }
   async function doMaterialIssue(moldId) {
     var rep = await findLatest("mm_repair", "mm_repairList", moldId);
     if (!rep) { toast("未找到该台账的维修单，无法领料", false); return; }
     var rd = await detail("mm_repair", "mm_repairList", rep.id);
-    var rows = rd.mm_repair_detail || rd.mm_repair_detailList || [];
+    var rows = rd.mm_repair_detailList || [];
     rows = rows.filter(function (r) { return r._status !== "Delete" && (r.materialName || r.materialn); });
-    if (!rows.length) { toast("该维修单孙表无材料明细，无需领料出库", false); return; }
+    if (!rows.length) { toast("该维修单孙表无材料明细（请先在维修单「维修明细」增行），无需领料出库", false); return; }
     var lines = [];
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i];
-      var name = r.materialName || r.materialn || "";
-      // materialName 是文本：先用名称查物料参照，拿不到则提示补物料编码字段
-      var ref = await post("bill/ref/getRefData?refCode=productcenter.productref&pageIndex=1&pageSize=20&terminalType=1&locale=zh_CN",
-        { refCode: "productcenter.productref", pageIndex: 1, pageSize: 20, search: name });
-      var recs = (((ref.data || {}).gridData || {}).recordList) || [];
-      var hit = recs.filter(function (x) { return (x.name || "") === name; })[0] || recs[0];
-      if (!hit) { toast("材料[" + name + "]未匹配到物料档案，请在维修单孙表补物料编码", false); return; }
+      var key = String(r.materialName || r.materialn || "").trim();
+      var hit = await findMaterial(key);
+      if (!hit) { toast("材料[" + key + "]未匹配到物料档案，请把维修明细的材料名称改为物料档案中的名称或编码", false); return; }
       var qty = Number(r.requireQty || r.qty || 0) || 1;
-      lines.push({ _status: "Insert", productn: hit.id, subQty: qty, qty: qty, unit: r.unit || hit.unit || "", stockUnitId: r.stockUnitId || hit.unit || "", memo: name });
+      var unitId = hit.unit || "";
+      lines.push({ _status: "Insert", productn: hit.id, subQty: qty, qty: qty,
+        batchno: r.batchno || "MOLD" + today().replace(/-/g, ""),
+        stockUnitId: unitId, unit: unitId, memo: key });
     }
     var body = { _status: "Insert", _entityName: "st.othoutrecord.OthOutRecord",
-      vouchdate: today(), memo: "模具维修领料-" + (moldId || "").slice(-6),
+      vouchdate: today(), memo: "模具维修领料-" + String(moldId).slice(-6),
       warehouse: OUT_WH, org: OUT_ORG, accountOrg: OUT_ORG,
       bustype: TRADE_TYPE_ID, bustype_name: TRADE_TYPE_CODE,
       othOutRecords: lines };
-    // 其他出库单在产品域，走 scm-stock 网关（相对路径 /yonbip-scm-stock/...）
     var r2 = await fetch("/yonbip-scm-stock/bill/save?terminalType=1&locale=zh_CN&serviceCode=st_othoutrecordlist&busiObj=st_othoutrecord&authId=save&oper=insert",
       { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ billnum: "st_othoutrecord", busiObj: "st_othoutrecord", locale: "zh_CN", data: body }) })
